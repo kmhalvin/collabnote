@@ -1,0 +1,6 @@
+name = "collabnote_fv"
+version = "0.1.0"
+defaultTargets = ["CollabNoteFV"]
+
+[[lean_lib]]
+name = "CollabNoteFV"
