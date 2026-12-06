@@ -1,6 +1,7 @@
 package com.collabnote.crdt.gc;
 
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
 
@@ -119,9 +120,9 @@ public class GCCRDT extends CRDT {
 
             unremovable.add(leftDelimiter);
             while (o != rightdelimiter) {
-                // cannot remove level base, and conflicting reference item, only removing when
-                // item is stable in every replica
-                if (!o.getLevelBase() && o.getLeftRefrencer() < 2 && o.getRightRefrencer() < 2) {
+                // cannot remove level base, items referenced as originRight (leftReferencer > 0),
+                // or conflicting originLeft reference items (rightReferencer >= 2)
+                if (!o.getLevelBase() && o.getLeftRefrencer() == 0 && o.getRightRefrencer() < 2) {
                     o.setGc(true);
                     o.left.right = o.right;
                     if (o.right != null)
@@ -172,14 +173,16 @@ public class GCCRDT extends CRDT {
         // recover state
         for (DeleteGroupSerializable deleteGroup : deleteGroupItems) {
             GCCRDTItem left = null;
-            for (CRDTItemSerializable i : deleteGroup.gcItems) {
+            Iterator<CRDTItemSerializable> it = deleteGroup.gcItems.iterator();
+            while (it.hasNext()) {
+                CRDTItemSerializable i = it.next();
                 GCCRDTItem gcItem = null;
                 try {
                     if (versionVector.exists(i.id))
                         gcItem = (GCCRDTItem) versionVector.find(i.id);
                     else {
                         newItems.add(i);
-                        deleteGroup.gcItems.remove(i);
+                        it.remove();
                         continue;
                     }
                 } catch (NoSuchElementException e) {
@@ -254,7 +257,7 @@ public class GCCRDT extends CRDT {
                 if (recoveredItem.isGarbageCollectable())
                     this.setDeleted(recoveredItem);
             }
-            latestCounter += deleteGroup.gcItems.size() - 1;
+            latestCounter += deleteGroup.gcItems.size();
         }
 
         for (GCCRDTItem i : recoveredItems)

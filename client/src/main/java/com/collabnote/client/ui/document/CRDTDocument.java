@@ -120,7 +120,9 @@ public class CRDTDocument extends PlainDocument implements DocumentListener, CRD
             changes = "";
         }
 
-        entity.getCrdtReplica().localInsert(offset, changes);
+        for (int i = 0; i < changes.length(); i++) {
+            entity.getCrdtReplica().localInsert(offset + i, String.valueOf(changes.charAt(i)));
+        }
     }
 
     @Override

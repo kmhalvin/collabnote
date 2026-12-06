@@ -29,32 +29,31 @@ public class TCRDT extends CRDT {
 
             @Override
             public void run() {
-                if (tail != null)
+                if (tail != null) {
                     try {
                         lock.lock();
                         if (!changed) {
                             // if no changes, scan new first buffer, old first buffer moved to second buffer
                             tail = scanDelimiter(tail);
+
+                            // remove trailing deleted items while holding lock
+                            CRDTItem tailRight = tail.right;
+                            if (tailRight != null) {
+                                tailRight.left = null;
+                                tail.right = null;
+                                // remove from version vector
+                                while (tailRight != null) {
+                                    versionVector.remove(tailRight);
+                                    tailRight = tailRight.right;
+                                }
+                            }
+                        } else {
+                            changed = false;
                         }
                     } finally {
-                        if (changed)
-                            changed = false;
-
                         lock.unlock();
-
-                        // eventually remove second buffer
-                        CRDTItem tailRight = tail.right;
-                        if (tailRight != null) {
-                            // null tail
-                            tail.right.left = null;
-                            tail.right = null;
-                            // remove from version vector
-                            while (tailRight != null) {
-                                versionVector.remove(tailRight);
-                                tailRight = tailRight.right;
-                            }
-                        }
                     }
+                }
             }
 
         }, 0, 15, TimeUnit.SECONDS);
@@ -75,6 +74,9 @@ public class TCRDT extends CRDT {
     }
 
     private CRDTItem scanDelimiter(CRDTItem p) {
+        if (!p.isDeleted) {
+            return p;
+        }
         while (p.left != null && p.left.isDeleted) {
             p = p.left;
         }

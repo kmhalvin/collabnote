@@ -54,48 +54,37 @@ All theorems below are machine-checked in Lean 4 (`lake build`, 0 warnings, 0 `s
 
 ---
 
-## 3. Discovered Defects & Mechanized Counterexamples
+## 3. Discovered Defects, Counterexamples & Applied Fixes
 
-Formal verification uncovered **three real defects** in the current Java implementation of `GCCRDT` (plus a downstream serialization divergence), all of which were both **mechanized in Lean 4** and **reproduced live on the JVM**:
+Formal verification uncovered **three real defects** in the original Java implementation of `GCCRDT` (plus a downstream serialization divergence), all of which were both **mechanized in Lean 4** and **reproduced live on the JVM**. All three defects have now been **fixed in `GCCRDT.java` and verified via post-fix regression tests**:
 
-### Defect H7 + H6 (Protocol-Level Asymmetry: Dangling External `originRight` → Serialization Divergence)
-- **Location**: [GCCRDT.java](../shared/src/main/java/com/collabnote/crdt/gc/GCCRDT.java#L124) (`o.getLeftRefrencer() < 2`) and [L144-L159](../shared/src/main/java/com/collabnote/crdt/gc/GCCRDT.java#L144-L159)
-- **Why it happens**: While `originLeft` locality holds under `rightRef < 2` (proven in `originLeft_locality_theorem`), the symmetric property **fails** for `originRight` because a concurrent lower-client-ID item `R` with the same `originLeft` can interpose between `v` and `v.originRight = c` without pointing to `c`!
-- **Minimal 6-Item Counterexample** (mechanized in `bug_H7_dangling_originRight_outside_group`, reproduced on JVM):
+### Defect H7 + H6 — Fixed (Protocol-Level Asymmetry: Dangling External `originRight` → Serialization Divergence)
+- **Location**: [GCCRDT.java](../shared/src/main/java/com/collabnote/crdt/gc/GCCRDT.java#L125) and [L145-L160](../shared/src/main/java/com/collabnote/crdt/gc/GCCRDT.java#L145-L160)
+- **Why it happened**: While `originLeft` locality holds under `rightRef < 2` (proven in `originLeft_locality_theorem`), the symmetric property **fails** for `originRight` because a concurrent lower-client-ID item `R` with the same `originLeft` can interpose between `v` and `v.originRight = c` without pointing to `c`.
+- **Minimal 6-Item Counterexample** (mechanized in `bug_H7_dangling_originRight_outside_group`):
   1. Level 0 base: `a (0-1, oL=null, oR=null)`, `d (0-2, oL=a, oR=null)`.
   2. Level 1 insertions:
      - `c (3-1, oL=a, oR=d)` → `lv=1`
      - `v (1-1, oL=a, oR=c)` → `lv=1`, increments `c.leftRef = 1`
-     - `R (2-1, oL=a, oR=d)` → `lv=1` (interposes between `v` and `c` because `1 < 2 < 3`!)
+     - `R (2-1, oL=a, oR=d)` → `lv=1` (interposes between `v` and `c` because `1 < 2 < 3`)
      - `e (3-2, oL=c, oR=d)` → `lv=1`, increments `c.rightRef = 1`
   3. Converged order: `a, v, R, c, e, d`. Delete `R` and `c`.
-  4. `GC(R, e)` runs: `c` satisfies `isGarbageCollectable = true`, `levelBase = false`, `leftRef = 1 < 2`, `rightRef = 1 < 2` → **`c` is physically unlinked and removed from `VersionVectors`**, while alive item `v` (strictly **outside** `[R, c, e]`) still holds **`v.originRight = c`**!
-  5. **Downstream Divergence (Bug H6)**: Serializing and deserializing this GC'd replica via `VersionVectors.serialize()` (`DocumentEntity.saveFile`/`loadFile` or `shareCRDT`) turns `"aved"` into **`"aedv"`** (reproduced live on JVM), because `v.originRight` binds to an unlinked `isGC = true` placeholder so `CRDT.integrate` scans past `e` and `d` to `null`.
-- **Verified Fix**: Change [GCCRDT.java](../shared/src/main/java/com/collabnote/crdt/gc/GCCRDT.java#L124) from `o.getLeftRefrencer() < 2` to `o.getLeftRefrencer() == 0` (proven sound in `safe_removable_no_originRight_references` and `fix_H7_prevents_dangling_originRight_on_example`), **or** track/rewire external `originRight` references explicitly.
+  4. Under the old guard (`leftRef < 2`), `GC(R, e)` unlinked `c` while alive external item `v` (outside `[R, c, e]`) still held `v.originRight = c`. Serializing and reloading (`VersionVectors.serialize()`) diverged from `"aved"` to `"aedv"`.
+- **Fix Applied & Verified**: Changed [GCCRDT.java](../shared/src/main/java/com/collabnote/crdt/gc/GCCRDT.java#L125) from `o.getLeftRefrencer() < 2` to `o.getLeftRefrencer() == 0` (proven sound in `safe_removable_no_originRight_references` and `fix_H7_prevents_dangling_originRight_on_example`). Post-fix JVM test confirms `c` is retained and serialize+reload converges (`"aved"` == `"aved"`).
 
-### Defect H4b (Multi-Group `recover()` Off-By-One Self-Loop Corruption)
-- **Location**: [GCCRDT.java](../shared/src/main/java/com/collabnote/crdt/gc/GCCRDT.java#L257)
-  ```java
-  latestCounter += deleteGroup.gcItems.size() - 1;
-  ```
-- **Why it happens**: `leftDelim_disjoint_rightDelim` proves two delete groups can never share an endpoint item (`R₁ ≠ L₂`), so `recoveredItems` stores `g₁.size() + g₂.size()` distinct items. Subtracting `1` shifts Group 2's restoration indices left by 1, overwriting Group 1's right delimiter (`i3`) with Group 2's left delimiter's origin (`i4.originLeft = i3`, creating a **self-loop `i3.originLeft == i3`**!) and leaving Group 2's right delimiter (`i6`) un-restored.
-- **Evidence**: Mechanized in `bug_H4b_multigroup_recover_self_loop` and reproduced live on JVM (`i3.originLeft=1-3`, `i6.originLeft=1-4` instead of `1-2`, `1-5`).
-- **Fix**: Change line 257 to `latestCounter += deleteGroup.gcItems.size();`.
+### Defect H4b — Fixed (Multi-Group `recover()` Off-By-One Self-Loop Corruption)
+- **Location**: [GCCRDT.java](../shared/src/main/java/com/collabnote/crdt/gc/GCCRDT.java#L259)
+- **Why it happened**: `leftDelim_disjoint_rightDelim` proves two delete groups can never share an endpoint item (`R₁ ≠ L₂`), so `recoveredItems` stores `g₁.size() + g₂.size()` distinct items. The old `latestCounter += deleteGroup.gcItems.size() - 1` shifted Group 2's restoration left by 1, overwriting Group 1's right delimiter (`i3`) into a self-loop (`i3.originLeft == i3`) and leaving Group 2's right delimiter (`i6`) stale (mechanized in `bug_H4b_multigroup_recover_self_loop`).
+- **Fix Applied & Verified**: Changed to `latestCounter += deleteGroup.gcItems.size();`. Post-fix JVM test confirms exact restoration (`i3.oL=1-2`, `i4.oL=1-3`, `i6.oL=1-5`).
 
-### Defect H4a (`ConcurrentModificationException` / `IndexOutOfBoundsException` in `recover()`)
-- **Location**: [GCCRDT.java](../shared/src/main/java/com/collabnote/crdt/gc/GCCRDT.java#L175-L184)
-  ```java
-  for (CRDTItemSerializable i : deleteGroup.gcItems) {
-      ...
-      deleteGroup.gcItems.remove(i);
-  ```
-- **Why it happens**: Removing from `deleteGroup.gcItems` inside an enhanced `for`-each loop throws `java.util.ConcurrentModificationException` (or, for the second-to-last element in `ArrayList`, silently skips the last element and triggers `IndexOutOfBoundsException` on line 221).
-- **Evidence**: Reproduced live on JVM (both `IndexOutOfBoundsException` on a 3-element group and `ConcurrentModificationException` on a 4-element group).
-- **Fix**: Iterate with an explicit `Iterator<CRDTItemSerializable>` and call `it.remove()`.
+### Defect H4a — Fixed (`ConcurrentModificationException` / `IndexOutOfBoundsException` in `recover()`)
+- **Location**: [GCCRDT.java](../shared/src/main/java/com/collabnote/crdt/gc/GCCRDT.java#L176-L188)
+- **Why it happened**: Calling `deleteGroup.gcItems.remove(i)` inside an enhanced `for`-each loop threw `ConcurrentModificationException` (or silently skipped the final element on 3-element lists, causing `IndexOutOfBoundsException`).
+- **Fix Applied & Verified**: Replaced with explicit `Iterator<CRDTItemSerializable>` + `it.remove()`. Post-fix JVM test passes cleanly on both 3-element and 4-element groups.
 
 ---
 
 ## 4. Summary of Happy-Path & Formal Verification Status
 
 - **Base `CRDT.java`**: **Verified 1:1 with `LeanYjs`** (both formally in Lean 4 and differentially across 500 randomized multi-agent scenarios / 6,732 ops).
-- **Centralized-Server GC Optimization (Algorithmic Design)**: The hierarchical `level` + `levelBase` + `rightReferencer` locality invariant is **mathematically sound for `originLeft`** (machine-checked in `originLeft_locality_theorem`), and the full centralized GC + Recovery protocol **satisfies Strong Eventual Consistency** (`centralized_gc_sec_convergence`, plus 100/100 happy-path JVM simulation scenarios reclaiming 275 interior tombstones) once the three concrete implementation/guard fixes above (`H4a`, `H4b`, and `H7`: `leftRef == 0`) are applied.
+- **Centralized-Server GC Optimization**: The hierarchical `level` + `levelBase` + `rightReferencer` locality invariant is **mathematically sound for `originLeft`** (`originLeft_locality_theorem`), and with the verified fixes (`H4a`, `H4b`, and `H7`: `leftRef == 0`) now applied to [GCCRDT.java](../shared/src/main/java/com/collabnote/crdt/gc/GCCRDT.java), the protocol satisfies **Strong Eventual Consistency** (`centralized_gc_sec_convergence`) and passes all post-fix regression and randomized centralized-GC convergence tests (100/100 scenarios).
