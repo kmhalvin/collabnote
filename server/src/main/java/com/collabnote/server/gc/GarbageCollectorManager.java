@@ -6,6 +6,7 @@ import java.util.concurrent.locks.ReentrantLock;
 
 import org.apache.commons.math3.util.Pair;
 
+import com.collabnote.crdt.CRDTID;
 import com.collabnote.crdt.CRDTItem;
 import com.collabnote.crdt.CRDTItemSerializable;
 import com.collabnote.crdt.CRDTRemoteTransaction;
@@ -36,12 +37,14 @@ public class GarbageCollectorManager extends Thread implements CRDTRemoteTransac
                     boolean isInsideDeleteGroup = false,
                             includeDeleteGroup = false;
                     GCCRDTItem leftDelimiter = null;
+                    ArrayList<CRDTID> interiorIds = new ArrayList<>();
                     while (ops != null) {
                         // group checking
                         if (isInsideDeleteGroup && !ops.isDeleteGroupDelimiter()) {
                             if (ops.isGarbageCollectable()) {
                                 includeDeleteGroup = true;
                                 ops.setServerGc(true);
+                                interiorIds.add(ops.id);
                             } else if (ops.isRightDeleteGroupDelimiter()) {
                                 if (includeDeleteGroup) {
                                     leftDelimiter.setServerGc(true);
@@ -51,18 +54,22 @@ public class GarbageCollectorManager extends Thread implements CRDTRemoteTransac
                                     // System.out.print(leftDelimiter.content + " " + ops.content + ", ");
 
                                     deleteGroupSerialize.add(new DeleteGroupSerializable(leftDelimiter.serialize(),
-                                            ops.serialize(), null));
+                                            ops.serialize(), null, interiorIds));
 
                                     isInsideDeleteGroup = includeDeleteGroup = false;
                                     leftDelimiter = null;
+                                    interiorIds = new ArrayList<>();
                                 } else {
                                     isInsideDeleteGroup = false;
                                     leftDelimiter = null;
+                                    interiorIds = new ArrayList<>();
                                 }
                             }
                         } else if (ops.isDeleteGroupDelimiter()) {
                             isInsideDeleteGroup = true;
+                            includeDeleteGroup = false;
                             leftDelimiter = ops;
+                            interiorIds = new ArrayList<>();
                         }
                         ops = (GCCRDTItem) ops.right;
                     }

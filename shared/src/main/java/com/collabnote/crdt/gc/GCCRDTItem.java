@@ -16,7 +16,18 @@ public class GCCRDTItem extends CRDTItem {
     // 4-8 = conflictReferenceLeft (mask = 12)
     // 16-32 = conflictReferenceRight (mask = 48)
     // 64 = server gc delete group marking
+    // 128 = client compacted-right bracket delimiter (hasCompactedRight)
     public byte flags;
+
+    // marks a surviving node whose immediate right neighbor(s) were compacted by GC
+    public boolean getCompactedRight() {
+        return (this.flags & 128) != 0;
+    }
+
+    public void setCompactedRight(boolean compactedRight) {
+        if (this.getCompactedRight() != compactedRight)
+            this.flags ^= 128;
+    }
 
     // used by server to mark gc able item
     public boolean getServerGc() {

@@ -61,6 +61,9 @@ public class VersionVectors implements Serializable {
     // can be improved with binary search, version sorted by id.clock / (index + 1)
     public CRDTItem find(CRDTID id) {
         ArrayList<CRDTItem> version = this.versionVector.get(id.agent);
+        if (version == null) {
+            throw new NoSuchElementException("unexpected");
+        }
         for (int i = 0; i < version.size(); i++) {
             CRDTItem item = version.get(i);
             if (item == null)

@@ -13,8 +13,122 @@ import com.collabnote.crdt.CRDTLocalListener;
 import com.collabnote.crdt.CRDTRemoteTransaction;
 
 public class GCCRDT extends CRDT {
+    protected ArrayList<CRDTItemSerializable> pendingRecoverQueue;
+
     public GCCRDT(int agent, CRDTRemoteTransaction remotelistener, CRDTLocalListener localListener) {
         super(agent, remotelistener, localListener);
+        this.pendingRecoverQueue = new ArrayList<>(0);
+    }
+
+    public List<CRDTItemSerializable> getPendingRecoverQueue() {
+        return this.pendingRecoverQueue;
+    }
+
+    /**
+     * Returns all locally compacted bracket pairs (left, right) currently marked with
+     * getCompactedRight() == true, so a P2P client with non-empty pendingRecoverQueue
+     * can request on-demand recovery of those spans from the centralized GC server.
+     */
+    public List<DeleteGroupSerializable> getCompactedBrackets() {
+        List<DeleteGroupSerializable> brackets = new ArrayList<>();
+        GCCRDTItem o = (GCCRDTItem) this.start;
+        while (o != null) {
+            if (o.getCompactedRight() && o.right != null) {
+                brackets.add(new DeleteGroupSerializable(o.serialize(), o.right.serialize(), null));
+            }
+            o = (GCCRDTItem) o.right;
+        }
+        return brackets;
+    }
+
+    private void enqueuePendingRecover(CRDTItemSerializable item) {
+        for (CRDTItemSerializable existing : this.pendingRecoverQueue) {
+            if (existing.id.equals(item.id)) {
+                return;
+            }
+        }
+        this.pendingRecoverQueue.add(item);
+    }
+
+    /**
+     * Checks whether a remote (e.g. P2P) insert conflicts with a locally compacted GC
+     * region and therefore must wait for server RECOVER before integration:
+     * - Race 1B: originLeft or originRight was compacted by GC (missing from VersionVectors
+     *   despite exists() == true, or detached with getGc() == true).
+     * - Race 1A: the integration window [originLeft, originRight) touches any node marked
+     *   getCompactedRight() == true (indicating removed interior items / rewired origins).
+     */
+    protected boolean isBlockedByGC(CRDTItemSerializable item) {
+        if (item.isGC) {
+            return false;
+        }
+
+        GCCRDTItem origL = null;
+        if (item.originLeft != null) {
+            if (!versionVector.exists(item.originLeft)) {
+                // Waiting on causal predecessor (not GC-blocked)
+                return false;
+            }
+            try {
+                origL = (GCCRDTItem) versionVector.find(item.originLeft);
+                if (origL == null || origL.getGc()) {
+                    return true;
+                }
+            } catch (NoSuchElementException e) {
+                return true;
+            }
+        }
+
+        GCCRDTItem origR = null;
+        if (item.originRight != null) {
+            if (!versionVector.exists(item.originRight)) {
+                // Waiting on causal predecessor (not GC-blocked)
+                return false;
+            }
+            try {
+                origR = (GCCRDTItem) versionVector.find(item.originRight);
+                if (origR == null || origR.getGc()) {
+                    return true;
+                }
+            } catch (NoSuchElementException e) {
+                return true;
+            }
+        }
+
+        // Scan [origL (or start), origR) for any compacted-right bracket delimiter
+        GCCRDTItem o = origL != null ? origL : (GCCRDTItem) this.start;
+        while (o != null && o != origR) {
+            if (o.getCompactedRight()) {
+                return true;
+            }
+            o = (GCCRDTItem) o.right;
+        }
+
+        return false;
+    }
+
+    @Override
+    public void tryRemoteInsert(CRDTItemSerializable item) {
+        if (versionVector.exists(item.id)) {
+            if (item.isDeleted)
+                tryRemoteDelete(item);
+            return;
+        }
+
+        if (!item.isGC && isBlockedByGC(item)) {
+            enqueuePendingRecover(item);
+            return;
+        }
+
+        super.tryRemoteInsert(item);
+    }
+
+    @Override
+    protected void delete(CRDTItem item) {
+        if (((GCCRDTItem) item).getGc()) {
+            return;
+        }
+        super.delete(item);
     }
 
     @Override
@@ -22,7 +136,7 @@ public class GCCRDT extends CRDT {
         if (versionVector.exists(item.id)) {
             try {
                 CRDTItem bitem = versionVector.find(item.id);
-                if (bitem != null)
+                if (bitem != null && !((GCCRDTItem) bitem).getGc())
                     delete(bitem);
             } catch (NoSuchElementException e) {
             }
@@ -44,6 +158,11 @@ public class GCCRDT extends CRDT {
         if (item.isGC) {
             bitem.setServerGc(true);
             return bitem;
+        }
+
+        if (isBlockedByGC(item)) {
+            enqueuePendingRecover(item);
+            return null;
         }
 
         return this.bindItem(item, bitem);
@@ -91,11 +210,30 @@ public class GCCRDT extends CRDT {
             }
 
             boolean isDeleteGroupStable = true;
+            ArrayList<CRDTID> actualInteriorIds = new ArrayList<>();
 
             GCCRDTItem o = (GCCRDTItem) leftDelimiter.right;
             // delete group stable if not splitted
-            while (o != rightDelimiter && (isDeleteGroupStable = o.isGarbageCollectable())) {
+            while (o != null && o != rightDelimiter && (isDeleteGroupStable = o.isGarbageCollectable())) {
+                actualInteriorIds.add(o.id);
                 o = (GCCRDTItem) o.right;
+            }
+            if (o != rightDelimiter) {
+                isDeleteGroupStable = false;
+            }
+
+            // Exact-span validation (prevents P2P Race 2: unseen deleted P2P item inside [L, R])
+            if (isDeleteGroupStable && i.expectedInteriorIds != null) {
+                if (actualInteriorIds.size() != i.expectedInteriorIds.size()) {
+                    isDeleteGroupStable = false;
+                } else {
+                    for (int k = 0; k < actualInteriorIds.size(); k++) {
+                        if (!actualInteriorIds.get(k).equals(i.expectedInteriorIds.get(k))) {
+                            isDeleteGroupStable = false;
+                            break;
+                        }
+                    }
+                }
             }
 
             if (isDeleteGroupStable) {
@@ -117,6 +255,7 @@ public class GCCRDT extends CRDT {
             rightdelimiter.setGc(false);
 
             GCCRDTItem o = (GCCRDTItem) leftDelimiter.right;
+            GCCRDTItem lastKept = leftDelimiter;
 
             unremovable.add(leftDelimiter);
             while (o != rightdelimiter) {
@@ -124,6 +263,7 @@ public class GCCRDT extends CRDT {
                 // or conflicting originLeft reference items (rightReferencer >= 2)
                 if (!o.getLevelBase() && o.getLeftRefrencer() == 0 && o.getRightRefrencer() < 2) {
                     o.setGc(true);
+                    lastKept.setCompactedRight(true);
                     o.left.right = o.right;
                     if (o.right != null)
                         o.right.left = o.left;
@@ -131,6 +271,7 @@ public class GCCRDT extends CRDT {
                 } else {
                     o.setGc(false);
                     unremovable.add(o);
+                    lastKept = o;
                 }
 
                 if (o == rightdelimiter)
@@ -173,6 +314,7 @@ public class GCCRDT extends CRDT {
         // recover state
         for (DeleteGroupSerializable deleteGroup : deleteGroupItems) {
             GCCRDTItem left = null;
+            boolean prevWasRecovered = false;
             Iterator<CRDTItemSerializable> it = deleteGroup.gcItems.iterator();
             while (it.hasNext()) {
                 CRDTItemSerializable i = it.next();
@@ -190,27 +332,49 @@ public class GCCRDT extends CRDT {
 
                 // expected first left is dg left delimiter
                 if (left == null) {
-                    if (gcItem == null) {
-                        throw new RuntimeException("unexpected");
+                    if (gcItem == null || gcItem.getGc()) {
+                        // Left delimiter itself was compacted by an enclosing delete group;
+                        // skip this sub-group until the enclosing bracket is recovered.
+                        it.remove();
+                        continue;
                     }
                     left = gcItem;
+                    prevWasRecovered = false;
                 } else {
+                    boolean isRestoredNode = false;
                     if (gcItem == null) {
+                        CRDTItem nextRight = left.right;
                         gcItem = new GCCRDTItem(
                                 i.content,
                                 i.id,
                                 i.isDeleted,
                                 left,
-                                null);
+                                nextRight);
+                        if (nextRight != null) {
+                            nextRight.left = gcItem;
+                        }
                         // set gc to flag item was gc
                         gcItem.setGc(true);
                         versionVector.recover(gcItem);
-                    } else {
-                        gcItem.left = left;
+                        isRestoredNode = true;
+                    } else if (gcItem.getGc()) {
+                        CRDTItem nextRight = left.right;
+                        gcItem.right = nextRight;
+                        if (nextRight != null) {
+                            nextRight.left = gcItem;
+                        }
+                        isRestoredNode = true;
                     }
 
-                    left.right = gcItem;
+                    // Only relink pointers across a compacted gap or restored node;
+                    // preserve existing links (and any locally/P2P-inserted split items)
+                    // when this replica never compacted this interval.
+                    if (isRestoredNode || prevWasRecovered || left.getCompactedRight()) {
+                        gcItem.left = left;
+                        left.right = gcItem;
+                    }
                     left = gcItem;
+                    prevWasRecovered = isRestoredNode;
                 }
 
                 recoveredItems.add(gcItem);
@@ -260,11 +424,21 @@ public class GCCRDT extends CRDT {
             latestCounter += deleteGroup.gcItems.size();
         }
 
-        for (GCCRDTItem i : recoveredItems)
+        for (GCCRDTItem i : recoveredItems) {
             i.setGc(false);
+            i.setCompactedRight(false);
+        }
 
         // insert item
         for (CRDTItemSerializable i : newItems)
             tryRemoteInsert(i);
+
+        // flush any P2P inserts previously deferred by compacted brackets
+        if (!this.pendingRecoverQueue.isEmpty()) {
+            ArrayList<CRDTItemSerializable> toRetry = new ArrayList<>(this.pendingRecoverQueue);
+            this.pendingRecoverQueue.clear();
+            for (CRDTItemSerializable i : toRetry)
+                tryRemoteInsert(i);
+        }
     }
 }
