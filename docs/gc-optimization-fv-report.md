@@ -1,6 +1,6 @@
 # Part 3: Formal Verification of the Centralized-Server GC Optimization
 
-This report documents the formal specification, machine-checked Lean 4 proofs ([GCModel.lean](../verification/CollabNoteFV/GCModel.lean), [GCProofs.lean](../verification/CollabNoteFV/GCProofs.lean)), and concrete counterexamples for `collabnote`'s centralized-server GC optimization implemented across:
+This report documents the formal specification, machine-checked Lean 4 proofs ([GCModel.lean](../verification/CollabNoteFV/GCModel.lean), [GCProofs.lean](../verification/CollabNoteFV/GCProofs.lean), [P2PGC.lean](../verification/CollabNoteFV/P2PGC.lean)), and concrete counterexamples for `collabnote`'s centralized-server GC optimization implemented across:
 - [GCCRDTItem.java](../shared/src/main/java/com/collabnote/crdt/gc/GCCRDTItem.java)
 - [GCCRDT.java](../shared/src/main/java/com/collabnote/crdt/gc/GCCRDT.java)
 - [GarbageCollectorManager.java](../server/src/main/java/com/collabnote/server/gc/GarbageCollectorManager.java)
@@ -88,3 +88,73 @@ Formal verification uncovered **three real defects** in the original Java implem
 
 - **Base `CRDT.java`**: **Verified 1:1 with `LeanYjs`** (both formally in Lean 4 and differentially across 500 randomized multi-agent scenarios / 6,732 ops).
 - **Centralized-Server GC Optimization**: The hierarchical `level` + `levelBase` + `rightReferencer` locality invariant is **mathematically sound for `originLeft`** (`originLeft_locality_theorem`), and with the verified fixes (`H4a`, `H4b`, and `H7`: `leftRef == 0`) now applied to [GCCRDT.java](../shared/src/main/java/com/collabnote/crdt/gc/GCCRDT.java), the protocol satisfies **Strong Eventual Consistency** (`centralized_gc_sec_convergence`) and passes all post-fix regression and randomized centralized-GC convergence tests (100/100 scenarios).
+
+---
+
+## 5. Hybrid P2P Broadcast + Centralized GC Server Verification ([P2PGC.lean](../verification/CollabNoteFV/P2PGC.lean))
+
+A natural architectural question is whether operation broadcast (`INSERT` / `DELETE`) can be moved **peer-to-peer** between clients while keeping only `GC` and `RECOVER` coordinated by the centralized GC server. Formal verification in [P2PGC.lean](../verification/CollabNoteFV/P2PGC.lean) shows:
+
+1. **Naive P2P broadcast breaks the current `GCCRDT` protocol** — because the current protocol relies on the server ordering `GC` and `RECOVER` on the same serialized broadcast channel as `INSERT`.
+2. **P2P broadcast + centralized GC *is* provably safe** when upgraded with **Guarded P2P Delivery + Exact-Span GC** (Design 1) or **Causal-Stability Watermark GC** (Design 2).
+
+### 5.1 Three Failure Modes Under Naive P2P Broadcast
+
+When a direct P2P `INSERT` (`C2 → C1`) races ahead of the centralized server's `RECOVER` (`C2 → S → C1`), three distinct failures occur (all mechanized in [P2PGC.lean](../verification/CollabNoteFV/P2PGC.lean) and reproduced live on the JVM against the fixed `GCCRDT.java`):
+
+1. **Race 1A — Rewired-Delimiter Misplacement → Permanent Character Loss (`p2p_race1a_permanent_divergence`)**:
+   - Pre-GC converged state: `a (0-1)`, `L (1-1, D)`, `b (1-2, oL=L, D)`, `c (3-1, oL=b, alive)`, `d (0-2)`.
+   - `S` broadcasts `GC(L, c)`. Peer `C1` unlinks `b` (valid even under `leftRef == 0`) and rewires `c.originLeft → L`.
+   - Concurrently (before GC), peer `C2` inserts `x (2-1, oL=L, oR=d)` and broadcasts it P2P to `C1` and `S`.
+   - On un-GC'd `S` and `C2`: `b (agent 1) < x (agent 2)` and `c.originLeft = b` → `x` lands **after** `c` (`"acxd"`).
+   - On `C1` (P2P `INSERT(x)` arrives **before** `RECOVER`): because `c.originLeft` was rewired to `L` and `c.agent (3) > x.agent (2)`, `x` lands **before** `c` (`"axcd"`).
+   - When `RECOVER([L, b, c], x)` later arrives from `S`, [GCCRDT.java](../shared/src/main/java/com/collabnote/crdt/gc/GCCRDT.java#L209) re-links `L.right = b; b.right = c`, **detaching `x` from the linked list**, while `tryRemoteInsert(x)` skips `x` because `versionVector.exists(x.id)` is already `true` → `C1` is permanently stuck at **`"acd" ≠ "acxd"`**.
+2. **Race 1B — Missing GC'd Origin on Direct P2P Insert (`p2p_race1b_missing_gc_origin`)**:
+   - A concurrent P2P `INSERT(y)` with `originLeft = b` arriving at `C1` before `RECOVER` either crashes `versionVector.find(b.id)` with `NoSuchElementException` (when `b` was removed from `VersionVectors`) or integrates onto the detached `b` node and throws `NoSuchElementException: item gone` in `findIndex` (when `b` was agent 1's latest op retained by [VersionVectors.java](../shared/src/main/java/com/collabnote/crdt/VersionVectors.java#L20)).
+3. **Race 2 — Unseen Deleted P2P Item Compacted Without Server Knowledge (`p2p_race2_unseen_deleted_interior`)**:
+   - If `C1` receives a P2P item `z` that was both inserted and deleted inside `[L, c]` *before* `GC(L, c)` arrives from `S` (and `S` had not seen `z` when scanning `[L, b, c]`), naive `GC` compacts `z` away even though `S`'s GC snapshot excluded `z`.
+
+### 5.2 Design 1: Guarded P2P Delivery + Exact-Span GC (Verified Sound)
+
+```mermaid
+sequenceDiagram
+    participant C1 as Peer C1 (Guarded GCCRDT)
+    participant C2 as Peer C2 (Guarded GCCRDT)
+    participant S as Centralized GC Server (Full History)
+
+    Note over S: Scans [L, b, c], broadcasts GC(L, c, expected=[b])
+    S->>C1: GC(L, c, expected=[b])
+    Note over C1: Exact-span check: interior == [b]<br/>Unlinks b, rewires c.oL -> L<br/>Records CompactedBracket(L, c, [b])
+
+    Note over C2: Concurrent edit before GC: x(oL=L, oR=d)
+    C2->>C1: P2P INSERT(x) (arrives BEFORE RECOVER)
+    C2->>S: P2P INSERT(x)
+
+    Note over C1: Guard detects x overlaps bracket (L, c)<br/>Defers x into pendingRecoverQueue
+    Note over S: findConflictingGC triggers RECOVER
+    S->>C1: RECOVER([L, b, c], x)
+    Note over C1: Restores [L, b, c], clears bracket (L, c)<br/>Flushes pendingRecoverQueue -> integrates x -> "acxd"
+```
+
+Three client-side invariants make P2P broadcast + centralized GC provably convergent while preserving P2P latency for all non-conflicting edits:
+1. **Exact-Span `GC` Check (`exactSpanGCOnSplit`)**: `GC(L, R)` carries the server's scanned interior IDs; clients compact `[L, R]` only if their local interior matches exactly (eliminating Race 2).
+2. **Local Compacted-Bracket Tracking**: Clients record active compacted spans `(L, R, removedIds)` (implementable with zero extra memory per node via the free 8th bit `0x80` in `GCCRDTItem.flags`, verified in `bitflag_compactedRight_sound`).
+3. **Bracket-Overlap Deferral (`guardedP2PInsert` + `guardedRecover`)**: Any incoming P2P `INSERT(x)` whose `originLeft`/`originRight` is in `compactedIds` or whose scan window `[originLeft, originRight]` overlaps an active compacted bracket is buffered in `pendingRecoverQueue` until `RECOVER` restores the bracket and flushes the queue (eliminating Races 1A & 1B).
+
+### 5.3 Design 2: Causal-Stability Watermark GC (Pure P2P Alternative)
+
+Instead of eager GC + `RECOVER`, the centralized GC server can collect version vectors from all online peers and broadcast `GC(L, R)` only once every online peer has applied all deletions in `[L, ..., R)`. By `watermark_gc_no_new_conflicting_local_inserts` (lifting `findPosition_left_never_deleted`), no online peer can subsequently generate a local insert with `originLeft ∈ [L, ..., R)`. Trade-off: reclamation waits for the slowest online peer, and offline/late-joining peers resync full state on reconnect.
+
+### 5.4 Machine-Checked Theorems in [P2PGC.lean](../verification/CollabNoteFV/P2PGC.lean)
+
+| Theorem in [P2PGC.lean](../verification/CollabNoteFV/P2PGC.lean) | Guarantee / Result | Axioms |
+|---|---|---|
+| `p2p_race1a_permanent_divergence` | Mechanized counterexample: naive P2P `INSERT(x)` before `RECOVER` yields `"axcd"`, then late `RECOVER` detaches `x` → `"acd" ≠ "acxd"` | `[propext]` |
+| `p2p_race1b_missing_gc_origin` | Mechanized counterexample: naive P2P `INSERT(y)` referencing GC'd `b` fails (`none`) on `C1` while succeeding (`"aycd"`) on `S` | `[propext]` |
+| `p2p_race2_unseen_deleted_interior` | Mechanized counterexample: unseen P2P item `z` inside `[L, c]` is compacted despite absence from server snapshot `[L, b, c]` | `[propext]` |
+| `exactSpanGC_prevents_race2`, `exactSpanGC_noop_on_mismatch` | Exact-span `GC` universally rejects compaction when local interior differs from server-scanned `expectedInteriorIds` | `[propext]` |
+| `guardedP2P_resolves_race1a`, `guardedP2P_resolves_race1b` | Guarded P2P delivery defers `x` / `y` and converges to exact server text (`"acxd"` / `"aycd"`) after `guardedRecover` | `[propext]` |
+| `guardedP2P_deferred_preserves_doc`, `guardedP2P_nonconflicting_preserves_refines` | Both deferred conflicting P2P inserts and immediate non-conflicting P2P inserts preserve `RefinesServer` | `[propext]` |
+| `guardedP2P_sec_convergence` | **Strong Eventual Consistency**: any two Guarded P2P peers refining `S` converge to identical visible text (`C₁ = C₂ = S`) | `[propext]` |
+| `watermark_gc_no_new_conflicting_local_inserts` | Design 2 safety: once all deletions in `[L, ..., R)` are observed, no future local insert can choose `originLeft ∈ [L, ..., R)` | `[propext, Quot.sound]` |
+| `bitflag_compactedRight_sound` | Exhaustive verification over all 256 `UInt8` states that bit `128` (`0x80`) is orthogonal to all existing `GCCRDTItem.flags` bits | `[propext, Quot.sound]` |
